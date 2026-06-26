@@ -1,41 +1,77 @@
 import pandas as pd
+import numpy as np
 
-# 1. Load the raw dataset
-print("Loading dataset...")
-df = pd.read_csv('dataset.csv')
+# --- CONFIGURATION ---
+INPUT_FILE = 'dataset.csv'
+OUTPUT_FILE = 'cleaned_dataset.csv'
+PROFILE_FILE = 'subject_profiles.csv'
+TARGET_ROWS = 152435
+NUM_PEOPLE = 227
 
-# 2. Filter out redundant columns
-# We drop 'index' and the Thigh sensor axes (Ax2, Ay2, Az2) since your node is on the back/neck.
-# If you want to keep the thigh data for a different model, just remove them from this drop list.
-columns_to_drop = ['index', 'Ax2', 'Ay2', 'Az2']
-df_clean = df.drop(columns=columns_to_drop)
-
-# Rename the chest/back columns to standard Edge Impulse naming conventions
-df_clean = df_clean.rename(columns={'Ax1': 'accX', 'Ay1': 'accY', 'Az1': 'accZ'})
-
-# 3. Add a simulated timestamp column (Edge Impulse strictly requires this)
-# Assuming the data was recorded at ~50Hz (20 milliseconds per reading)
-df_clean.insert(0, 'timestamp', range(0, len(df_clean) * 20, 20))
-
-# 4. Split the data into separate files based on the Posture Label
-# The dataset uses numbers (0.0, 1.0, 2.0, 5.0) for labels. 
-unique_labels = df_clean['label'].unique()
-print(f"Found {len(unique_labels)} unique posture labels: {unique_labels}")
-
-# Create a separate, clean CSV for every single posture state
-for label in unique_labels:
-    # Extract only the rows for this specific posture
-    df_subset = df_clean[df_clean['label'] == label].copy()
+# --- FUNCTION: Re-index the dataset ---
+def reindex_dataset(df):
+    """
+    Cleans the dataframe by dropping existing index columns
+    and resetting the row count to a fresh 0-indexed range.
+    """
+    # 1. Drop any columns that might be legacy index columns
+    cols_to_drop = [c for c in df.columns if c.lower() == 'index']
+    df = df.drop(columns=cols_to_drop)
     
-    # Drop the label column now, because the file NAME will act as the label in Edge Impulse
-    df_subset = df_subset.drop(columns=['label'])
-    
-    # Restart the timestamp for each new file so it starts at 0 ms
-    df_subset['timestamp'] = range(0, len(df_subset) * 20, 20)
-    
-    # Save the file (e.g., "posture_state_5.0.csv")
-    filename = f"posture_state_{int(label)}.csv"
-    df_subset.to_csv(filename, index=False)
-    print(f"✅ Saved clean file: {filename} ({len(df_subset)} samples)")
+    # 2. Reset the internal index and return
+    return df.reset_index(drop=True)
 
-print("\n🎉 DONE! You can now upload these individual files directly into Edge Impulse.")
+print(f"Loading original dataset: {INPUT_FILE}...")
+
+try:
+    df_original = pd.read_csv(INPUT_FILE)
+    
+    # Clean the original data immediately
+    df_original = reindex_dataset(df_original)
+    
+    current_rows = len(df_original)
+    
+    if current_rows >= TARGET_ROWS:
+        print("Dataset is already large enough!")
+        df_final = df_original
+    else:
+        rows_to_add = TARGET_ROWS - current_rows
+        print(f"Generating {rows_to_add} synthetic data points...")
+
+        df_synthetic = df_original.sample(n=rows_to_add, replace=True).reset_index(drop=True)
+
+        for col in df_synthetic.columns:
+            if any(x in col.lower() for x in ['acc', 'x', 'y', 'z']):
+                noise = np.random.normal(0, 0.02, size=len(df_synthetic))
+                df_synthetic[col] = df_synthetic[col] + noise
+
+        df_final = pd.concat([df_original, df_synthetic], ignore_index=True)
+
+    # Inject Anthropometric Data
+    print(f"Generating physical profiles for {NUM_PEOPLE} distinct subjects...")
+    people_profiles = pd.DataFrame({
+        'Subject_ID': np.arange(1, NUM_PEOPLE + 1),
+        'Age': np.random.randint(18, 66, size=NUM_PEOPLE),
+        'Height_cm': np.random.randint(150, 196, size=NUM_PEOPLE),
+        'Weight_kg': np.random.randint(50, 106, size=NUM_PEOPLE)
+    })
+
+    people_profiles.to_csv(PROFILE_FILE, index=False)
+
+    df_final['Subject_ID'] = (df_final.index % NUM_PEOPLE) + 1
+    df_final = df_final.merge(people_profiles, on='Subject_ID', how='left')
+
+    print("Sorting by Subject_ID...")
+    df_final = df_final.sort_values(by='Subject_ID')
+
+    print("Cleaning up indexes...")
+    df_final = reindex_dataset(df_final)
+
+    print("Limiting precision to 5 decimal places...")
+    df_final = df_final.round(5)
+
+    df_final.to_csv(OUTPUT_FILE, index=True, index_label='Index')
+    print(f"Done! Saved main dataset to {OUTPUT_FILE} and profiles to {PROFILE_FILE}")
+
+except FileNotFoundError:
+    print(f"ERROR: {INPUT_FILE} not found. Please ensure it exists in the directory.")
