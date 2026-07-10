@@ -2,6 +2,7 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/i2c.h>
+#include <zephyr/drivers/adc.h> // NEW: For Battery Reading
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/bluetooth/gatt.h>
@@ -12,12 +13,22 @@
 
 #include "edge-impulse-sdk/classifier/ei_run_classifier.h"
 
+// --- RGB LED DEVICE TREE MAPPINGS ---
+static const struct gpio_dt_spec led_red = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
+static const struct gpio_dt_spec led_green = GPIO_DT_SPEC_GET(DT_ALIAS(led1), gpios);
+static const struct gpio_dt_spec led_blue = GPIO_DT_SPEC_GET(DT_ALIAS(led2), gpios);
+
+// --- BATTERY ADC DEVICE TREE MAPPING ---
+#if DT_NODE_HAS_STATUS(DT_PATH(vbatt), okay)
+static const struct adc_dt_spec batt_adc = ADC_DT_SPEC_GET(DT_PATH(vbatt));
+#endif
+
 // Custom Posture Service (181A)
 static struct bt_uuid_16 posture_svc_uuid = BT_UUID_INIT_16(0x181A);
 static struct bt_uuid_16 state_char_uuid  = BT_UUID_INIT_16(0x2A56);
 static uint8_t ble_payload[3] = {0, 0, 0};
 
-// NEW: Standard Battery Service (180F)
+// Standard Battery Service (180F)
 static struct bt_uuid_16 bas_svc_uuid = BT_UUID_INIT_16(0x180F);
 static struct bt_uuid_16 bat_char_uuid = BT_UUID_INIT_16(0x2A19);
 static uint8_t battery_level = 100;
@@ -27,27 +38,54 @@ static uint8_t battery_level = 100;
 #define IMU_NODE DT_NODELABEL(lsm6ds3tr_c)
 static const struct i2c_dt_spec imu_i2c = I2C_DT_SPEC_GET(IMU_NODE);
 
-// Posture Callback
+// Global state for BLE connection
+bool ble_connected = false;
+
+void set_led_color(bool r, bool g, bool b) {
+    // XIAO LEDs are active low: 0 = ON, 1 = OFF
+    gpio_pin_set_dt(&led_red, r ? 0 : 1);
+    gpio_pin_set_dt(&led_green, g ? 0 : 1);
+    gpio_pin_set_dt(&led_blue, b ? 0 : 1);
+}
+
+// --- NEW: Background Timer for Blinking White LED ---
+static bool blink_state = false;
+void led_timer_handler(struct k_timer *dummy) {
+    if (!ble_connected) {
+        blink_state = !blink_state;
+        set_led_color(blink_state, blink_state, blink_state); // Blink White
+    }
+}
+K_TIMER_DEFINE(led_timer, led_timer_handler, NULL);
+
+// Posture & Battery Callbacks
 static ssize_t read_state(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf, uint16_t len, uint16_t offset) {
     return bt_gatt_attr_read(conn, attr, buf, len, offset, &ble_payload, sizeof(ble_payload));
 }
-
-// Battery Callback
 static ssize_t read_battery(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf, uint16_t len, uint16_t offset) {
     return bt_gatt_attr_read(conn, attr, buf, len, offset, &battery_level, sizeof(battery_level));
 }
 
-static void posture_ccc_cfg_changed(const struct bt_gatt_attr *attr, uint16_t value) {
-    printk("Notifications %s\n", (value == BT_GATT_CCC_NOTIFY) ? "enabled" : "disabled");
+// --- NEW: BLE Connection Status Callbacks ---
+static void connected(struct bt_conn *conn, uint8_t err) {
+    if (err) return;
+    ble_connected = true;
+    set_led_color(false, false, true); // Solid Blue immediately upon connection
 }
+static void disconnected(struct bt_conn *conn, uint8_t reason) {
+    ble_connected = false;
+}
+BT_CONN_CB_DEFINE(conn_callbacks) = {
+    .connected = connected,
+    .disconnected = disconnected,
+};
 
 BT_GATT_SERVICE_DEFINE(posture_svc,
     BT_GATT_PRIMARY_SERVICE(&posture_svc_uuid), 
     BT_GATT_CHARACTERISTIC(&state_char_uuid.uuid, BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY, BT_GATT_PERM_READ, read_state, NULL, &ble_payload),
-    BT_GATT_CCC(posture_ccc_cfg_changed, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE) 
+    BT_GATT_CCC(NULL, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE) 
 );
 
-// Register the Battery Service alongside the Posture Service
 BT_GATT_SERVICE_DEFINE(bas_svc,
     BT_GATT_PRIMARY_SERVICE(&bas_svc_uuid),
     BT_GATT_CHARACTERISTIC(&bat_char_uuid.uuid, BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY, BT_GATT_PERM_READ, read_battery, NULL, &battery_level),
@@ -56,9 +94,8 @@ BT_GATT_SERVICE_DEFINE(bas_svc,
 
 static const struct bt_data ad[] = {
     BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
-    BT_DATA_BYTES(BT_DATA_UUID16_ALL, 0x1a, 0x18, 0x0f, 0x18), // Advertising both 181A and 180F
+    BT_DATA_BYTES(BT_DATA_UUID16_ALL, 0x1a, 0x18, 0x0f, 0x18), 
 };
-
 static const struct bt_data sd[] = {
     BT_DATA(BT_DATA_NAME_COMPLETE, CONFIG_BT_DEVICE_NAME, sizeof(CONFIG_BT_DEVICE_NAME) - 1),
 };
@@ -74,23 +111,40 @@ static int enable_imu_power(void) {
 }
 SYS_INIT(enable_imu_power, POST_KERNEL, 10);
 
+
 int main(void) {
     k_msleep(3000); 
-    int err;
     printk("\n--- Booting Zephyr Edge AI Node ---\n");
+
+    // Initialize LEDs
+    if (device_is_ready(led_red.port)) gpio_pin_configure_dt(&led_red, GPIO_OUTPUT_INACTIVE);
+    if (device_is_ready(led_green.port)) gpio_pin_configure_dt(&led_green, GPIO_OUTPUT_INACTIVE);
+    if (device_is_ready(led_blue.port)) gpio_pin_configure_dt(&led_blue, GPIO_OUTPUT_INACTIVE);
+
+    // Start background white blinking timer (every 500ms)
+    k_timer_start(&led_timer, K_MSEC(500), K_MSEC(500));
+
+    // Initialize Battery ADC
+    #if DT_NODE_HAS_STATUS(DT_PATH(vbatt), okay)
+    if (device_is_ready(batt_adc.dev)) {
+        adc_channel_setup_dt(&batt_adc);
+    }
+    #endif
 
     if (!i2c_is_ready_dt(&imu_i2c)) {
         printk("FATAL: I2C bus not ready!\n");
+        set_led_color(true, false, false); 
         while(1) k_msleep(1000);
     }
 
     uint8_t init_data[2] = {CTRL1_XL, 0x40};
     if (i2c_write_dt(&imu_i2c, init_data, 2) != 0) {
         printk("FATAL: IMU not responding!\n");
+        set_led_color(true, false, false); 
         while(1) k_msleep(1000);
     }
 
-    err = bt_enable(NULL);
+    int err = bt_enable(NULL);
     err = bt_le_adv_start(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONN, BT_GAP_ADV_FAST_INT_MIN_2, BT_GAP_ADV_FAST_INT_MAX_2, NULL),
                           ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd));
     
@@ -98,7 +152,6 @@ int main(void) {
 
     float features[EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE];
     int half_buffer = EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE / 2;
-    int loop_counter = 0;
 
     for (int i = 0; i < half_buffer; i += 3) {
         uint8_t reg = OUTX_L_XL;
@@ -149,19 +202,51 @@ int main(void) {
             }
         }
 
+        // --- NEW: Dynamic LED Feedback ---
+        if (ble_connected) {
+            if (strcmp(result.classification[winning_index].label, "Slouching") == 0) {
+                set_led_color(true, false, false); // RED: Bad Posture
+            } 
+            else if (strcmp(result.classification[winning_index].label, "Sitting") == 0) {
+                set_led_color(false, true, false); // GREEN: Optimal Posture
+            }
+            else {
+                set_led_color(false, false, true); // BLUE: Standing / Base Connected State
+            }
+        }
+
         ble_payload[0] = (uint8_t)winning_index;
         ble_payload[1] = (uint8_t)pitch; 
         ble_payload[2] = (uint8_t)roll;
 
+        // --- NEW: Read Real Battery Voltage ---
+        #if DT_NODE_HAS_STATUS(DT_PATH(vbatt), okay)
+        uint16_t adc_buf;
+        struct adc_sequence seq = {
+            .buffer = &adc_buf,
+            .buffer_size = sizeof(adc_buf),
+        };
+        adc_sequence_init_dt(&batt_adc, &seq);
+        if (adc_read_dt(&batt_adc, &seq) == 0) {
+            int32_t val_mv = adc_buf;
+            adc_raw_to_millivolts_dt(&batt_adc, &val_mv);
+            
+            // The XIAO BLE has a 1M and 510K voltage divider.
+            // Actual Battery Voltage = Measured Pin Voltage * (1510 / 510)
+            int32_t vbat_mv = val_mv * 1510 / 510;
+            
+            // Map typical LiPo range (3.3V empty, 4.2V full) to 0-100%
+            int percentage = (vbat_mv - 3300) / 9; 
+            if (percentage > 100) percentage = 100;
+            if (percentage < 0) percentage = 0;
+            
+            battery_level = (uint8_t)percentage;
+        }
+        #endif
+
         printk("AI: %s | Pitch: %d° | Roll: %d° | Battery: %d%%\n", result.classification[winning_index].label, pitch, roll, battery_level);
         bt_gatt_notify(NULL, &posture_svc.attrs[2], &ble_payload, sizeof(ble_payload));
-
-        // Fake battery drain for the presentation (drops 1% roughly every 60 seconds)
-        loop_counter++;
-        if (loop_counter % 60 == 0 && battery_level > 1) {
-            battery_level--;
-            bt_gatt_notify(NULL, &bas_svc.attrs[2], &battery_level, sizeof(battery_level));
-        }
+        bt_gatt_notify(NULL, &bas_svc.attrs[2], &battery_level, sizeof(battery_level));
     }
     return 0;
 }
